@@ -26,11 +26,11 @@ class FondoBase(BaseModel):
     """Schema base de Fondo/ETF."""
     ticker: str = Field(..., max_length=20)
     nombre: str | None = Field(None, max_length=200)
-    tipo: str | None = None
-    mercado: str | None = None
-    precio_actual: Decimal | None = None
-    rendimiento_anual: Decimal | None = None
-    rendimiento_ytd: Decimal | None = None
+    tipo: TipoFondo | str | None = Field(None, description="Tipo de fondo (ETF, MUTUAL_FUND, INDEX_FUND)")
+    mercado: Mercado | str | None = Field(None, description="Mercado (US, MX, EU, GLOBAL)")
+    precio_actual: Decimal | None = Field(None, description="Precio actual en USD")
+    rendimiento_anual: Decimal | None = Field(None, description="Rendimiento anual en %")
+    rendimiento_ytd: Decimal | None = Field(None, description="Rendimiento YTD en %")
     fecha_actualizacion: date
 
 

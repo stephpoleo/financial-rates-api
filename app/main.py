@@ -14,7 +14,8 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from app.config import settings
 from app.database import init_pool, close_pool
-from app.routers import cetes, sofipos, fondos, comparar
+from app.routers import cetes, sofipos, fondos, comparar, indicadores
+from app.scheduler import init_scheduler, shutdown_scheduler
 
 
 @asynccontextmanager
@@ -22,8 +23,10 @@ async def lifespan(app: FastAPI):
     """Maneja el ciclo de vida de la aplicación."""
     # Startup
     init_pool()
+    init_scheduler()
     yield
     # Shutdown
+    shutdown_scheduler()
     close_pool()
 
 
@@ -52,7 +55,7 @@ API para consultar rendimientos financieros en México.
 # Configurar CORS
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],  # En producción, especificar dominios
+    allow_origins=settings.cors_origins,  # "*" en dev; restringir vía ALLOWED_ORIGINS en .env para producción
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -63,6 +66,7 @@ app.include_router(cetes.router, prefix="/api")
 app.include_router(sofipos.router, prefix="/api")
 app.include_router(fondos.router, prefix="/api")
 app.include_router(comparar.router, prefix="/api")
+app.include_router(indicadores.router, prefix="/api")
 
 
 @app.get("/")
@@ -77,6 +81,7 @@ def root():
             "sofipos": "/api/sofipos",
             "fondos": "/api/fondos",
             "comparar": "/api/comparar",
+            "indicadores": "/api/indicadores",
         },
         "documentacion": "/docs",
     }

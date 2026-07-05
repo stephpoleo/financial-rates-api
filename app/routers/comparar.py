@@ -1,14 +1,78 @@
 """Router de API para comparación de instrumentos."""
 
+from pydantic import BaseModel
 from fastapi import APIRouter, Depends
 import psycopg
 
 from app.database import get_db
 
+
+class CeteComparacion(BaseModel):
+    """CETE para comparación."""
+    plazo: int
+    tasa: float
+    fecha: str
+
+
+class SofipoComparacion(BaseModel):
+    """SOFIPO para comparación."""
+    nombre: str
+    tasa: float
+    plazo: int
+
+
+class FondoComparacion(BaseModel):
+    """Fondo/ETF para comparación."""
+    ticker: str
+    nombre: str
+    precio: float | None
+    rendimiento_ytd: float | None
+
+
+class MejorCete(BaseModel):
+    """Mejor CETE."""
+    plazo: int
+    tasa: float
+
+
+class MejorSofipo(BaseModel):
+    """Mejor SOFIPO."""
+    nombre: str
+    tasa: float
+    plazo: int
+
+
+class MejorFondo(BaseModel):
+    """Mejor Fondo."""
+    ticker: str
+    rendimiento_ytd: float | None
+
+
+class ResumenComparacion(BaseModel):
+    """Resumen de la comparación."""
+    mejor_cete: MejorCete | None
+    mejor_sofipo: MejorSofipo | None
+    mejor_fondo: MejorFondo | None
+    nota: str
+
+
+class ComparacionResponse(BaseModel):
+    """Respuesta del endpoint de comparación."""
+    cetes: list[CeteComparacion]
+    sofipos_top: list[SofipoComparacion]
+    fondos_top: list[FondoComparacion]
+    resumen: ResumenComparacion
+
+
 router = APIRouter(prefix="/comparar", tags=["Comparación"])
 
+# Plazo usado para comparar SOFIPOs entre sí (la fuente no publica GAT nominal
+# por institución, solo tasa por plazo consolidado; 365 es el más comparable
+# a un rendimiento anualizado)
+SOFIPO_COMPARAR_PLAZO = 365
 
-@router.get("")
+
+@router.get("", response_model=ComparacionResponse)
 def comparar_instrumentos(db: psycopg.Connection = Depends(get_db)):
     """
     Compara rendimientos actuales de CETES, SOFIPOs y ETFs.
@@ -24,14 +88,20 @@ def comparar_instrumentos(db: psycopg.Connection = Depends(get_db)):
         """)
         cetes = cur.fetchall()
 
-        # Obtener top 5 SOFIPOs
+        # Obtener top 5 SOFIPOs por tasa del plazo de referencia
         cur.execute("""
-            SELECT nombre, gat_nominal, gat_real
-            FROM sofipos
-            WHERE gat_nominal IS NOT NULL
-            ORDER BY gat_nominal DESC
+            SELECT s.nombre, mejor_plazo.tasa, mejor_plazo.plazo
+            FROM sofipos s
+            JOIN LATERAL (
+                SELECT tasa, plazo
+                FROM sofipo_plazos sp
+                WHERE sp.sofipo_id = s.id AND sp.plazo = %s
+                ORDER BY sp.fecha_actualizacion DESC
+                LIMIT 1
+            ) mejor_plazo ON true
+            ORDER BY mejor_plazo.tasa DESC
             LIMIT 5
-        """)
+        """, (SOFIPO_COMPARAR_PLAZO,))
         sofipos = cur.fetchall()
 
         # Obtener top 5 ETFs por rendimiento
@@ -61,8 +131,8 @@ def comparar_instrumentos(db: psycopg.Connection = Depends(get_db)):
         "sofipos_top": [
             {
                 "nombre": s["nombre"],
-                "gat_nominal": float(s["gat_nominal"]) if s["gat_nominal"] else None,
-                "gat_real": float(s["gat_real"]) if s["gat_real"] else None,
+                "tasa": float(s["tasa"]),
+                "plazo": s["plazo"],
             }
             for s in sofipos
         ],
@@ -82,7 +152,8 @@ def comparar_instrumentos(db: psycopg.Connection = Depends(get_db)):
             } if mejor_cete else None,
             "mejor_sofipo": {
                 "nombre": mejor_sofipo["nombre"],
-                "gat_nominal": float(mejor_sofipo["gat_nominal"]),
+                "tasa": float(mejor_sofipo["tasa"]),
+                "plazo": mejor_sofipo["plazo"],
             } if mejor_sofipo else None,
             "mejor_fondo": {
                 "ticker": mejor_fondo["ticker"],
