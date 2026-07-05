@@ -22,6 +22,9 @@ yfinance==0.2.36
 # Scheduling
 apscheduler==3.10.4
 
+# Reintentos ante fallas transitorias de red
+tenacity==8.2.3
+
 # Logging
 loguru==0.7.2
 

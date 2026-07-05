@@ -53,6 +53,9 @@ htmlcov/
 *.log
 logs/
 
+# Estado de runtime del ETF collector (contador de llamadas diarias)
+app/collectors/.api_calls.json
+
 # OS
 .DS_Store
 Thumbs.db
@@ -63,3 +66,10 @@ alembic/versions/*.pyc
 # Jupyter
 .ipynb_checkpoints/
 nul
+
+# Claude Config (submodule - opcional)
+.claude-config/
+
+# Claude Code local settings
+.claude/settings.local.json
+.claude/*.local.json

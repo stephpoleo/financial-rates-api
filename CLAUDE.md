@@ -48,6 +48,11 @@ External APIs/Scraping → Collectors → PostgreSQL → FastAPI REST API
 
 - **Config** (`app/config.py`): Pydantic Settings for environment variables
 
+- **Scheduler** (`app/scheduler.py`): APScheduler background jobs
+  - Runs ETF, CETES, and SOFIPO collectors daily
+  - Configured for `America/Mexico_City` timezone
+  - Controlled by `ENABLE_SCHEDULER` env var
+
 ## Database Schema
 
 **Tables:**
@@ -126,10 +131,27 @@ uvicorn app.main:app --host 0.0.0.0 --port 8000
 ```
 
 ### Running Scheduler
+
+The scheduler starts automatically with the API when `ENABLE_SCHEDULER=true`.
+
+**Daily Schedule (America/Mexico_City timezone):**
+| Collector | Time | Limit |
+|-----------|------|-------|
+| ETFs | 07:00 | 25/day (Alpha Vantage free tier) |
+| CETES | 10:00 | No limit |
+| SOFIPOs | 12:00 | No limit |
+
 ```bash
-# Start scheduler (runs collectors at configured times)
-python app/main.py
-# Check logs: tail -f logs/scheduler.log
+# Start API with scheduler
+uvicorn app.main:app --reload
+
+# Run collectors manually
+python -m app.collectors.etf_collector
+python -m app.collectors.banxico_collector
+python -m app.collectors.sofipo_scraper
+
+# Check ETF API calls remaining today
+python -c "from app.collectors.etf_collector import ETFCollector; print(ETFCollector().get_remaining_calls())"
 ```
 
 ### Testing
@@ -196,6 +218,13 @@ docker-compose up -d --build
 - Register: https://www.alphavantage.co/support/#api-key
 - Free tier: 25 requests/day
 - Add to `.env`: `ALPHA_VANTAGE_API_KEY=your_key`
+- **25 ETFs monitored:**
+  - Indices: SPY, QQQ, VOO, VTI, IWM, DIA
+  - Bonds: BND, TLT, AGG
+  - International: VEA, VWO, EWW, EFA
+  - Sectors: XLK, XLF, XLE, XLV, XLI
+  - Commodities: GLD, SLV, USO
+  - Popular: ARKK, VNQ, SCHD, JEPI
 
 **Tasas.mx (SOFIPOs):**
 - No API - web scraping required
@@ -265,8 +294,9 @@ config.set_main_option("sqlalchemy.url", get_database_url())
 - **Unique Constraints**: Prevent duplicate data in all tables
 - **Relationships**: `Sofipo.plazos` is one-to-many with cascade delete
 - **Logging**: Use `loguru` for all collectors and scheduler
-- **Rate Limiting**: Implement in all external API calls
+- **Rate Limiting**: ETF collector tracks daily API calls (25 max), persisted in `.api_calls.json`
 - **Error Handling**: All collectors must handle HTTP errors, parsing errors, DB errors
+- **Scheduler**: Integrated in `main.py` lifespan, starts/stops with API
 
 ## Verification Queries
 

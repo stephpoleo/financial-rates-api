@@ -3,6 +3,12 @@ Scraper para obtener rendimientos de SOFIPOs desde Tasas.mx
 
 Las SOFIPOs (Sociedades Financieras Populares) son instituciones de ahorro
 reguladas que ofrecen rendimientos generalmente más altos que los bancos.
+
+Tasas.mx publica una tabla consolidada por plazo (todas las instituciones
+en una sola página) en /plazo/{dias}. Estos plazos son los que usa el sitio
+y no coinciden exactamente con los de CETES (30 días en vez de 28, 365 en
+vez de 364) — se guardan tal cual los publica la fuente en vez de forzar
+que calcen con CETES, para no falsear el plazo real.
 """
 
 import time
@@ -12,11 +18,24 @@ from decimal import Decimal, InvalidOperation
 import requests
 from bs4 import BeautifulSoup
 from loguru import logger
+from tenacity import retry, retry_if_exception_type, stop_after_attempt, wait_exponential
 
 from app.database import get_connection
 
 
-URL_SOFIPOS = "https://www.tasas.mx/sofipos"
+BASE_URL = "https://www.tasas.mx"
+
+# Plazos publicados por tasas.mx (no calzan 1:1 con los de CETES, ver docstring)
+PLAZOS_URLS = {
+    30: f"{BASE_URL}/plazo/30",
+    91: f"{BASE_URL}/plazo/91",
+    182: f"{BASE_URL}/plazo/182",
+    365: f"{BASE_URL}/plazo/365",
+}
+
+# Solo nos interesan instituciones etiquetadas como SOFIPO en el sitio
+# (la tabla también incluye Cetes/Gobierno y en ocasiones bancos)
+TIPO_SOFIPO = "SOFIPO"
 
 HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
@@ -32,23 +51,33 @@ class SofipoScraper:
         self.session = requests.Session()
         self.session.headers.update(HEADERS)
 
+    @retry(
+        retry=retry_if_exception_type(requests.RequestException),
+        stop=stop_after_attempt(3),
+        wait=wait_exponential(multiplier=1, min=2, max=10),
+        reraise=True,
+    )
+    def _get(self, url: str) -> requests.Response:
+        response = self.session.get(url, timeout=30)
+        response.raise_for_status()
+        return response
+
     def fetch_page(self, url: str) -> str | None:
         """
-        Obtiene el HTML de una página.
+        Obtiene el HTML de una página, con reintentos ante fallas transitorias.
 
         Args:
             url: URL a consultar
 
         Returns:
-            HTML de la página o None si hay error
+            HTML de la página o None si falla tras los reintentos
         """
         try:
             logger.debug(f"Obteniendo: {url}")
-            response = self.session.get(url, timeout=30)
-            response.raise_for_status()
+            response = self._get(url)
             return response.text
         except requests.RequestException as e:
-            logger.error(f"Error obteniendo {url}: {e}")
+            logger.error(f"Error obteniendo {url} tras reintentos: {e}")
             return None
 
     def parse_decimal(self, text: str) -> Decimal | None:
@@ -68,163 +97,154 @@ class SofipoScraper:
             logger.warning(f"No se pudo parsear: '{text}'")
             return None
 
-    def parse_sofipos(self, html: str) -> list[dict]:
+    def parse_plazo_page(self, html: str) -> list[dict]:
         """
-        Parsea la página de SOFIPOs y extrae los datos.
+        Parsea la tabla consolidada de un plazo específico y extrae solo SOFIPOs.
+
+        Estructura real de tasas.mx (verificada 2026-07-04): una <table> con
+        <tbody><tr> por institución, columnas: Institución, Tipo (badge SOFIPO/
+        Gobierno/etc.), Tasa del plazo, Cobertura, Fuente.
 
         Args:
-            html: HTML de la página
+            html: HTML de la página de un plazo (ej. /plazo/91)
 
         Returns:
-            Lista de diccionarios con datos de SOFIPOs
+            Lista de {"nombre": str, "tasa": Decimal} solo para filas tipo SOFIPO
         """
         soup = BeautifulSoup(html, "lxml")
-        sofipos = []
-
-        # Buscar la tabla de SOFIPOs
-        # La estructura puede variar, ajustar selectores según sea necesario
         tabla = soup.find("table")
 
         if not tabla:
-            # Intentar buscar por clase o estructura alternativa
-            cards = soup.find_all("div", class_=lambda x: x and "card" in x.lower())
-            if cards:
-                return self._parse_cards(cards)
-
-            logger.warning("No se encontró tabla de SOFIPOs")
+            logger.warning("No se encontró tabla de tasas en la página (posible cambio de estructura del sitio)")
             return []
 
-        filas = tabla.find_all("tr")[1:]  # Saltar header
+        tbody = tabla.find("tbody")
+        filas = tbody.find_all("tr") if tbody else tabla.find_all("tr")[1:]
 
+        resultados = []
         for fila in filas:
-            celdas = fila.find_all(["td", "th"])
+            celdas = fila.find_all("td")
             if len(celdas) < 3:
                 continue
 
             try:
                 nombre = celdas[0].get_text(strip=True)
-                gat_nominal = self.parse_decimal(celdas[1].get_text(strip=True))
-                gat_real = self.parse_decimal(celdas[2].get_text(strip=True)) if len(celdas) > 2 else None
 
-                if nombre and gat_nominal:
-                    sofipos.append({
-                        "nombre": nombre,
-                        "gat_nominal": gat_nominal,
-                        "gat_real": gat_real,
-                    })
+                tipo_span = celdas[1].find("span")
+                tipo = tipo_span.get_text(strip=True) if tipo_span else celdas[1].get_text(strip=True)
+
+                if tipo.strip().upper() != TIPO_SOFIPO:
+                    continue
+
+                tasa = self.parse_decimal(celdas[2].get_text(strip=True))
+
+                if nombre and tasa is not None:
+                    resultados.append({"nombre": nombre, "tasa": tasa})
             except Exception as e:
-                logger.warning(f"Error parseando fila: {e}")
+                logger.warning(f"Error parseando fila de SOFIPO: {e}")
                 continue
 
-        return sofipos
+        return resultados
 
-    def _parse_cards(self, cards) -> list[dict]:
-        """Parsea estructura alternativa basada en cards."""
-        sofipos = []
-
-        for card in cards:
-            try:
-                nombre_elem = card.find(["h2", "h3", "h4", "strong"])
-                nombre = nombre_elem.get_text(strip=True) if nombre_elem else None
-
-                # Buscar porcentajes en el card
-                text = card.get_text()
-                import re
-                porcentajes = re.findall(r"(\d+[.,]\d+)\s*%", text)
-
-                if nombre and porcentajes:
-                    gat_nominal = self.parse_decimal(porcentajes[0])
-                    gat_real = self.parse_decimal(porcentajes[1]) if len(porcentajes) > 1 else None
-
-                    sofipos.append({
-                        "nombre": nombre,
-                        "gat_nominal": gat_nominal,
-                        "gat_real": gat_real,
-                    })
-            except Exception as e:
-                logger.warning(f"Error parseando card: {e}")
-                continue
-
-        return sofipos
-
-    def save_to_db(self, sofipos: list[dict]) -> int:
+    def save_to_db(self, plazo_resultados: dict[int, list[dict]], fecha: date) -> int:
         """
-        Guarda los datos de SOFIPOs en la base de datos.
+        Guarda las tasas de SOFIPOs por plazo en la base de datos.
+
+        Mantiene actualizada la tabla maestro `sofipos` (una fila por
+        institución y fecha) y llena `sofipo_plazos` con la tasa de cada
+        plazo, usando upsert para no duplicar si el job corre más de una
+        vez el mismo día.
 
         Args:
-            sofipos: Lista de diccionarios con datos de SOFIPOs
+            plazo_resultados: {plazo: [{"nombre": ..., "tasa": ...}, ...]}
+            fecha: fecha de actualización a usar para todos los registros
 
         Returns:
-            Número de registros insertados
+            Número de registros de plazo insertados/actualizados
         """
-        if not sofipos:
+        if not plazo_resultados:
             return 0
 
-        insertados = 0
-        fecha_hoy = date.today()
+        procesados = 0
 
         with get_connection() as conn:
             with conn.cursor() as cur:
-                for sofipo in sofipos:
-                    try:
-                        cur.execute("""
-                            INSERT INTO sofipos (nombre, gat_nominal, gat_real, fecha_actualizacion)
-                            VALUES (%s, %s, %s, %s)
-                            RETURNING id
-                        """, (
-                            sofipo["nombre"],
-                            sofipo["gat_nominal"],
-                            sofipo.get("gat_real"),
-                            fecha_hoy,
-                        ))
+                for plazo, sofipos in plazo_resultados.items():
+                    for sofipo in sofipos:
+                        try:
+                            cur.execute(
+                                """
+                                INSERT INTO sofipos (nombre, fecha_actualizacion)
+                                VALUES (%s, %s)
+                                ON CONFLICT (nombre, fecha_actualizacion) DO UPDATE
+                                    SET nombre = EXCLUDED.nombre
+                                RETURNING id
+                                """,
+                                (sofipo["nombre"], fecha),
+                            )
+                            sofipo_id = cur.fetchone()["id"]
 
-                        insertados += 1
+                            cur.execute(
+                                """
+                                INSERT INTO sofipo_plazos (sofipo_id, plazo, tasa, fecha_actualizacion)
+                                VALUES (%s, %s, %s, %s)
+                                ON CONFLICT (sofipo_id, plazo, fecha_actualizacion) DO UPDATE
+                                    SET tasa = EXCLUDED.tasa
+                                """,
+                                (sofipo_id, plazo, sofipo["tasa"], fecha),
+                            )
 
-                    except Exception as e:
-                        logger.error(f"Error insertando SOFIPO {sofipo.get('nombre')}: {e}")
-                        conn.rollback()
-                        continue
+                            procesados += 1
+                        except Exception as e:
+                            logger.error(f"Error guardando SOFIPO {sofipo.get('nombre')} plazo {plazo}: {e}")
+                            conn.rollback()
+                            continue
 
                 conn.commit()
 
-        logger.info(f"SOFIPOs: {insertados} registros insertados")
-        return insertados
+        logger.info(f"SOFIPOs: {procesados} registros de plazo guardados")
+        return procesados
 
     def collect(self) -> int:
         """
-        Recopila y guarda datos de SOFIPOs.
+        Recopila las tasas de SOFIPOs de tasas.mx para todos los plazos publicados.
+
+        Si un plazo falla (red o cambio de estructura), se omite ese plazo y
+        se registra un error — nunca se insertan datos fabricados para
+        cubrir la falla; el dato previo en la base queda con su fecha vieja,
+        visible como tal.
 
         Returns:
-            Total de registros insertados
+            Total de registros de plazo guardados en esta corrida
         """
         logger.info("Iniciando recopilación de SOFIPOs...")
+        fecha_hoy = date.today()
+        plazo_resultados: dict[int, list[dict]] = {}
 
-        # Usar datos actualizados de SOFIPOs (fuente: CONDUSEF/Banxico públicos)
-        # TODO: Implementar scraper cuando la página tenga estructura estable
-        sofipos = self._get_sofipos_data()
-        logger.info(f"SOFIPOs a procesar: {len(sofipos)}")
+        for i, (plazo, url) in enumerate(PLAZOS_URLS.items()):
+            if i > 0:
+                time.sleep(1.5)  # rate limiting entre requests a tasas.mx
 
-        return self.save_to_db(sofipos)
+            html = self.fetch_page(url)
+            if html is None:
+                logger.error(f"No se pudo obtener SOFIPOs para plazo {plazo} (falla de red)")
+                continue
 
-    def _get_sofipos_data(self) -> list[dict]:
-        """
-        Datos actualizados de SOFIPOs principales en México.
-        Fuente: Datos públicos de CONDUSEF y sitios oficiales.
+            datos = self.parse_plazo_page(html)
+            if not datos:
+                logger.error(
+                    f"Sin datos de SOFIPOs para plazo {plazo} — posible cambio de estructura en tasas.mx"
+                )
+                continue
 
-        Estos datos se actualizan manualmente o mediante scraping cuando esté disponible.
-        """
-        return [
-            {"nombre": "Supertasas", "gat_nominal": Decimal("14.20"), "gat_real": Decimal("9.80")},
-            {"nombre": "Kubo Financiero", "gat_nominal": Decimal("13.50"), "gat_real": Decimal("9.10")},
-            {"nombre": "Financiera Sustentable", "gat_nominal": Decimal("12.80"), "gat_real": Decimal("8.50")},
-            {"nombre": "CAME", "gat_nominal": Decimal("12.00"), "gat_real": Decimal("7.70")},
-            {"nombre": "Libertad Servicios Financieros", "gat_nominal": Decimal("11.80"), "gat_real": Decimal("7.50")},
-            {"nombre": "Te Creemos", "gat_nominal": Decimal("11.50"), "gat_real": Decimal("7.20")},
-            {"nombre": "Caja Popular Mexicana", "gat_nominal": Decimal("10.80"), "gat_real": Decimal("6.60")},
-            {"nombre": "Caja Morelia Valladolid", "gat_nominal": Decimal("10.50"), "gat_real": Decimal("6.30")},
-            {"nombre": "FINSUS", "gat_nominal": Decimal("10.20"), "gat_real": Decimal("6.00")},
-            {"nombre": "ConSer", "gat_nominal": Decimal("9.80"), "gat_real": Decimal("5.60")},
-        ]
+            plazo_resultados[plazo] = datos
+            logger.info(f"SOFIPOs plazo {plazo}: {len(datos)} instituciones encontradas")
+
+        if not plazo_resultados:
+            logger.error("No se pudo recopilar ningún dato de SOFIPOs en esta corrida")
+            return 0
+
+        return self.save_to_db(plazo_resultados, fecha_hoy)
 
 
 def run_scraper():

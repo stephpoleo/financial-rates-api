@@ -1,12 +1,17 @@
 """Router de API para CETES."""
 
 from datetime import date
+from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 import psycopg
 
 from app.database import get_db
 from app.schemas.cetes import CetesResponse
+
+# Plazos válidos de CETES
+PLAZOS_VALIDOS = (28, 91, 182, 364)
+PlazoType = Literal[28, 91, 182, 364]
 
 router = APIRouter(prefix="/cetes", tags=["CETES"])
 
@@ -97,8 +102,11 @@ def obtener_cete_por_plazo(
     db: psycopg.Connection = Depends(get_db),
 ):
     """Obtiene la tasa más reciente para un plazo específico."""
-    if plazo not in [28, 91, 182, 364]:
-        raise HTTPException(status_code=400, detail="Plazo debe ser 28, 91, 182 o 364")
+    if plazo not in PLAZOS_VALIDOS:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Plazo debe ser uno de: {', '.join(map(str, PLAZOS_VALIDOS))}"
+        )
 
     with db.cursor() as cur:
         cur.execute("""

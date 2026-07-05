@@ -12,6 +12,7 @@ import json
 
 import requests
 from loguru import logger
+from tenacity import retry, retry_if_exception_type, stop_after_attempt, wait_exponential
 
 from app.config import settings
 from app.database import get_connection
@@ -21,7 +22,7 @@ from app.database import get_connection
 MAX_DAILY_CALLS = 25
 CALLS_FILE = Path(__file__).parent / ".api_calls.json"
 
-# Lista de ETFs a monitorear (limitada a 20 para dejar margen)
+# Lista de ETFs a monitorear (25 = límite diario de Alpha Vantage gratuito)
 ETFS_LIST = [
     # ETFs de Estados Unidos - Índices principales
     {"ticker": "SPY", "nombre": "SPDR S&P 500 ETF", "tipo": "ETF", "mercado": "US"},
@@ -29,29 +30,36 @@ ETFS_LIST = [
     {"ticker": "VOO", "nombre": "Vanguard S&P 500 ETF", "tipo": "ETF", "mercado": "US"},
     {"ticker": "VTI", "nombre": "Vanguard Total Stock Market ETF", "tipo": "ETF", "mercado": "US"},
     {"ticker": "IWM", "nombre": "iShares Russell 2000 ETF", "tipo": "ETF", "mercado": "US"},
+    {"ticker": "DIA", "nombre": "SPDR Dow Jones Industrial Average ETF", "tipo": "ETF", "mercado": "US"},
 
     # ETFs de Bonos
     {"ticker": "BND", "nombre": "Vanguard Total Bond Market ETF", "tipo": "ETF", "mercado": "US"},
     {"ticker": "TLT", "nombre": "iShares 20+ Year Treasury Bond ETF", "tipo": "ETF", "mercado": "US"},
+    {"ticker": "AGG", "nombre": "iShares Core US Aggregate Bond ETF", "tipo": "ETF", "mercado": "US"},
 
     # ETFs Internacionales
     {"ticker": "VEA", "nombre": "Vanguard FTSE Developed Markets ETF", "tipo": "ETF", "mercado": "GLOBAL"},
     {"ticker": "VWO", "nombre": "Vanguard FTSE Emerging Markets ETF", "tipo": "ETF", "mercado": "GLOBAL"},
     {"ticker": "EWW", "nombre": "iShares MSCI Mexico ETF", "tipo": "ETF", "mercado": "MX"},
+    {"ticker": "EFA", "nombre": "iShares MSCI EAFE ETF", "tipo": "ETF", "mercado": "GLOBAL"},
 
     # ETFs de Sectores
     {"ticker": "XLK", "nombre": "Technology Select Sector SPDR", "tipo": "ETF", "mercado": "US"},
     {"ticker": "XLF", "nombre": "Financial Select Sector SPDR", "tipo": "ETF", "mercado": "US"},
     {"ticker": "XLE", "nombre": "Energy Select Sector SPDR", "tipo": "ETF", "mercado": "US"},
+    {"ticker": "XLV", "nombre": "Health Care Select Sector SPDR", "tipo": "ETF", "mercado": "US"},
+    {"ticker": "XLI", "nombre": "Industrial Select Sector SPDR", "tipo": "ETF", "mercado": "US"},
 
     # ETFs de Oro y Commodities
     {"ticker": "GLD", "nombre": "SPDR Gold Shares", "tipo": "ETF", "mercado": "US"},
     {"ticker": "SLV", "nombre": "iShares Silver Trust", "tipo": "ETF", "mercado": "US"},
+    {"ticker": "USO", "nombre": "United States Oil Fund", "tipo": "ETF", "mercado": "US"},
 
     # Otros populares
     {"ticker": "ARKK", "nombre": "ARK Innovation ETF", "tipo": "ETF", "mercado": "US"},
     {"ticker": "VNQ", "nombre": "Vanguard Real Estate ETF", "tipo": "ETF", "mercado": "US"},
     {"ticker": "SCHD", "nombre": "Schwab US Dividend Equity ETF", "tipo": "ETF", "mercado": "US"},
+    {"ticker": "JEPI", "nombre": "JPMorgan Equity Premium Income ETF", "tipo": "ETF", "mercado": "US"},
 ]
 
 BASE_URL = "https://www.alphavantage.co/query"
@@ -108,6 +116,17 @@ class ETFCollector:
         """Retorna llamadas restantes hoy."""
         return max(0, MAX_DAILY_CALLS - self.calls_today)
 
+    @retry(
+        retry=retry_if_exception_type(requests.RequestException),
+        stop=stop_after_attempt(3),
+        wait=wait_exponential(multiplier=1, min=2, max=10),
+        reraise=True,
+    )
+    def _get(self, params: dict) -> requests.Response:
+        response = requests.get(BASE_URL, params=params, timeout=30)
+        response.raise_for_status()
+        return response
+
     def fetch_etf_data(self, ticker: str) -> dict | None:
         """
         Obtiene datos de un ETF usando Alpha Vantage GLOBAL_QUOTE.
@@ -130,8 +149,7 @@ class ETFCollector:
                 "apikey": self.api_key,
             }
 
-            response = requests.get(BASE_URL, params=params, timeout=30)
-            response.raise_for_status()
+            response = self._get(params)
             self._increment_calls()
 
             data = response.json()
